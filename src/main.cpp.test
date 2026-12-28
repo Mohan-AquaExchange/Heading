@@ -1,0 +1,187 @@
+// Flashing and wiring test: reports the ESP32, the BNO085 and the NEO-M9N.
+// Changes no saved settings on either sensor.
+#include <Adafruit_BNO08x.h>
+#include <Arduino.h>
+#include <SPI.h>
+
+#include "pins.h"
+
+static Adafruit_BNO08x bno(PIN_BNO_RST);
+static HardwareSerial gps(2);
+
+static bool bnoOk = false;
+static uint32_t gpsBaud = 0;  // 0 = not found
+static const char *bnoFault = "";
+static uint32_t lastBnoDataMs = 0;
+static uint32_t lastBnoTryMs = 0;
+static uint32_t lastGpsTryMs = 0;
+static uint32_t lastReportMs = 0;
+
+static uint32_t bnoEvents = 0;
+static sh2_RotationVectorWAcc_t rv;
+static uint8_t rvAccuracy = 0;
+
+static uint32_t gpsBytes = 0;
+static uint32_t gpsLines = 0;
+static String gpsLine;
+static String lastGga;
+
+static bool startBno() {
+  // The library has one session slot, so release it before starting again.
+  static bool sessionOpen = false;
+  if (sessionOpen) sh2_close();
+  sessionOpen = true;
+
+  if (bno.begin_SPI(PIN_BNO_CS, PIN_BNO_INT, &SPI) &&
+      bno.enableReport(SH2_ROTATION_VECTOR, 20000)) {  // 50 Hz
+    lastBnoDataMs = millis();
+    return true;
+  }
+
+  // A powered BNO085 in SPI mode pulls INT low soon after a reset.
+  bnoFault = "no INT signal: check power, GND, INT, RST, PS0 and PS1 high";
+  const uint32_t start = millis();
+  while (millis() - start < 300) {
+    if (digitalRead(PIN_BNO_INT) == LOW) {
+      bnoFault = "INT low but no SPI reply: check SCK, MISO, MOSI, CS";
+      break;
+    }
+    delay(1);
+  }
+  return false;
+}
+
+// Accepts a baud rate if the receiver sends NMEA or answers a version poll.
+static bool probeGps(uint32_t baud) {
+  static const uint8_t pollVersion[] = {0xB5, 0x62, 0x0A, 0x04,
+                                        0x00, 0x00, 0x0E, 0x34};
+  gps.updateBaudRate(baud);
+  delay(20);
+  while (gps.available()) gps.read();
+  gps.write(pollVersion, sizeof(pollVersion));
+
+  uint32_t window = 0;
+  const uint32_t start = millis();
+  while (millis() - start < 1300) {
+    while (gps.available()) {
+      window = (window << 8) | static_cast<uint8_t>(gps.read());
+      if (window == 0xB5620A04 || (window >> 8) == 0x24474E ||  // "$GN"
+          (window >> 8) == 0x244750) {                          // "$GP"
+        return true;
+      }
+    }
+    delay(1);
+  }
+  return false;
+}
+
+static uint32_t findGps() {
+  for (uint32_t baud : {38400u, 115200u, 9600u}) {
+    if (probeGps(baud)) return baud;
+  }
+  return 0;
+}
+
+static void readBno() {
+  if (!bnoOk) return;
+  if (bno.wasReset()) bno.enableReport(SH2_ROTATION_VECTOR, 20000);
+  sh2_SensorValue_t value;
+  // INT low means data is waiting; reading without it would block.
+  for (int i = 0; i < 4 && digitalRead(PIN_BNO_INT) == LOW; i++) {
+    if (bno.getSensorEvent(&value) &&
+        value.sensorId == SH2_ROTATION_VECTOR) {
+      rv = value.un.rotationVector;
+      rvAccuracy = value.status & 0x03;
+      bnoEvents++;
+      lastBnoDataMs = millis();
+    }
+  }
+}
+
+static void readGps() {
+  while (gps.available()) {
+    const char c = static_cast<char>(gps.read());
+    gpsBytes++;
+    if (c == '\n') {
+      if (gpsLine.startsWith("$")) {
+        gpsLines++;
+        if (gpsLine.substring(3, 6) == "GGA") lastGga = gpsLine;
+      }
+      gpsLine = "";
+    } else if (c != '\r') {
+      if (gpsLine.length() > 120) gpsLine = "";
+      gpsLine += c;
+    }
+  }
+}
+
+static void report() {
+  Serial.printf("[%lu s] ESP32 OK", millis() / 1000);
+
+  if (bnoOk && bnoEvents > 0) {
+    // Rotation about the vertical axis, counter-clockwise. Not yet a heading.
+    const float yaw = atan2f(2.0f * (rv.real * rv.k + rv.i * rv.j),
+                             1.0f - 2.0f * (rv.j * rv.j + rv.k * rv.k)) *
+                      RAD_TO_DEG;
+    Serial.printf(" | BNO085 OK %lu/s yaw %.1f acc %u",
+                  static_cast<unsigned long>(bnoEvents), yaw, rvAccuracy);
+  } else {
+    Serial.printf(" | BNO085 FAIL (%s)",
+                  bnoOk ? "started, no data" : bnoFault);
+  }
+
+  if (gpsBaud == 0) {
+    Serial.println(" | GPS FAIL (not found)");
+  } else if (gpsBytes == 0) {
+    Serial.printf(" | GPS FAIL (found at %lu, now silent)\n",
+                  static_cast<unsigned long>(gpsBaud));
+    gpsBaud = 0;  // search again
+  } else {
+    Serial.printf(" | GPS OK %lu baud, %lu lines/s %s\n",
+                  static_cast<unsigned long>(gpsBaud),
+                  static_cast<unsigned long>(gpsLines), lastGga.c_str());
+  }
+  bnoEvents = 0;
+  gpsBytes = 0;
+  gpsLines = 0;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n=== Heading/COG flashing test ===");
+  Serial.printf("Chip %s rev %d, flash %lu MB, built %s %s\n",
+                ESP.getChipModel(), ESP.getChipRevision(),
+                static_cast<unsigned long>(ESP.getFlashChipSize() >> 20),
+                __DATE__, __TIME__);
+
+  SPI.begin(PIN_BNO_SCK, PIN_BNO_MISO, PIN_BNO_MOSI, PIN_BNO_CS);
+  gps.setRxBufferSize(2048);
+  gps.begin(38400, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+
+  gpsBaud = findGps();
+  bnoOk = startBno();
+  lastBnoTryMs = lastGpsTryMs = lastReportMs = millis();
+}
+
+void loop() {
+  readBno();
+  readGps();
+
+  if (millis() - lastReportMs >= 1000) {
+    lastReportMs = millis();
+    report();
+  }
+  if (bnoOk && millis() - lastBnoDataMs >= 3000) {
+    bnoOk = false;  // gone quiet: restart it
+    bnoFault = "stopped sending data";
+  }
+  if (!bnoOk && millis() - lastBnoTryMs >= 5000) {
+    bnoOk = startBno();
+    lastBnoTryMs = millis();
+  }
+  if (gpsBaud == 0 && millis() - lastGpsTryMs >= 5000) {
+    gpsBaud = findGps();
+    lastGpsTryMs = millis();
+  }
+}
